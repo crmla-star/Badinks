@@ -11,6 +11,8 @@ export interface Player {
   games_played: number
   /** 1-2 = team 1, 3-4 = team 2 while on court */
   court_slot: number | null
+  /** which court they're on, null while waiting */
+  court_number: number | null
 }
 
 export interface Session {
@@ -21,12 +23,14 @@ export interface Session {
   is_paused: boolean
   round_count: number
   rotation_mode: RotationMode
+  court_count: number
   version: number
   created_at: string
 }
 
 export interface Round {
   round_number: number
+  court_number: number
   player_names: string[]
   started_at: string
   ended_at?: string | null
@@ -35,6 +39,7 @@ export interface Round {
 export interface SessionState {
   session: Session
   players: Player[]
-  current_round: Round | null
+  /** running games, at most one per court */
+  current_rounds: Round[]
   recent_rounds: Round[]
 }

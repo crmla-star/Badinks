@@ -58,8 +58,10 @@ select t.eq((select name from public.sessions where code = :'code'), 'Sunday Din
 select t.eq((select rotation_mode from public.sessions where code = :'code'), 'fair_random', 'new sessions default to fair random');
 select t.expect_error(format($$select public.set_rotation_mode(%L, 'nope', 'fifo')$$, :'code'), 'NOT_AUTHORIZED');
 select t.expect_error(format($$select public.set_rotation_mode(%L, %L, 'chaos')$$, :'code', :'key'), 'INVALID_MODE');
--- the classic FIFO checks below use 4-off-4-on
+select t.eq((select court_count::int from public.sessions where code = :'code'), 2, 'new sessions start with 2 courts');
+-- the classic FIFO checks below use 4-off-4-on on a single court
 select public.set_rotation_mode(:'code', :'key', 'fifo');
+select public.set_court_count(:'code', :'key', 1);
 select t.eq(public.verify_organizer(:'code', :'key'), true, 'organizer key verifies');
 select t.eq(public.verify_organizer(:'code', 'wrong'), false, 'wrong key does not verify');
 
@@ -163,6 +165,7 @@ select t.eq((select cardinality(team1_ids) = 2 and cardinality(team2_ids) = 2 fr
 -- ---------- fair random rotation with exactly 8 players ----------
 select r->>'code' as code3, r->>'admin_key' as key3 from (select public.create_session('Eight', '1234') r) x \gset
 select public.join_queue(:'code3', n) from unnest(array['A','B','C','D','E','F','G','H']) n;
+select public.set_court_count(:'code3', :'key3', 1);
 select public.start_game(:'code3', :'key3');
 select t.eq(t.lineup(:'code3'), 'A,B,C,D | E,F,G,H', 'fair: first game is the first four to join');
 select public.end_game(:'code3', :'key3', 1);
@@ -199,8 +202,75 @@ select t.eq((select games_played = (select min(games_played) from public.players
                                       where p2.session_id = p.session_id and p2.id <> p.id)
                from public.players p where p.id = :'late_id'), true, 'fair: newcomer starts level with the least-played');
 
+-- ---------- several courts ----------
+-- "1:A,B,C,D 2:E,F,G,H | I,J": who is on each court, then the line
+reset role;
+create function t.courts(p_code text) returns text language sql as $$
+  select coalesce((select string_agg(c.n || ':' || c.names, ' ' order by c.n) from (
+                     select p.court_number n, string_agg(p.name, ',' order by p.name) names
+                       from public.players p join public.sessions s on s.id = p.session_id
+                      where s.code = p_code and p.state = 'playing' group by 1) c), '')
+      || ' | ' ||
+         coalesce((select string_agg(p.name, ',' order by p.queue_pos) from public.players p
+                    join public.sessions s on s.id = p.session_id
+                   where s.code = p_code and p.state = 'waiting'), '');
+$$;
+grant execute on function t.courts(text) to anon;
+set role anon;
+select r->>'code' as code4, r->>'admin_key' as key4 from (select public.create_session('Courts', '1234') r) x \gset
+select public.set_rotation_mode(:'code4', :'key4', 'fifo');
+select public.join_queue(:'code4', n) from unnest(array['A','B','C','D','E','F']) n;
+select public.start_game(:'code4', :'key4');
+select t.eq(t.courts(:'code4'), '1:A,B,C,D | E,F', 'courts: start fills only as many courts as there are players for');
+select t.expect_error(format($$select public.start_game(%L, %L)$$, :'code4', :'key4'), 'NOT_ENOUGH_PLAYERS');
+select t.expect_error(format($$select public.start_game(%L, %L, 1)$$, :'code4', :'key4'), 'GAME_IN_PROGRESS');
+select t.expect_error(format($$select public.start_game(%L, %L, 3)$$, :'code4', :'key4'), 'INVALID_COURT');
+select public.join_queue(:'code4', n) from unnest(array['G','H','I','J','K','L','M']) n;
+select t.eq(t.courts(:'code4'), '1:A,B,C,D | E,F,G,H,I,J,K,L,M', 'courts: a free court waits for the organizer');
+select public.start_game(:'code4', :'key4', 2);
+select t.eq(t.courts(:'code4'), '1:A,B,C,D 2:E,F,G,H | I,J,K,L,M', 'courts: two games run at the same time');
+select t.expect_error(format($$select public.start_game(%L, %L)$$, :'code4', :'key4'), 'GAME_IN_PROGRESS');
+select public.end_game(:'code4', :'key4', 2);
+select t.eq(t.courts(:'code4'), '1:A,B,C,D 2:I,J,K,L | M,E,F,G,H', 'courts: ending court 2 rotates only court 2');
+select t.expect_error(format($$select public.end_game(%L, %L, 2)$$, :'code4', :'key4'), 'ROUND_ALREADY_ENDED');
+select public.remove_player(:'code4', :'key4', t.pid(:'code4', 'B'));
+select t.eq(t.courts(:'code4'), '1:A,C,D,M 2:I,J,K,L | E,F,G,H', 'courts: a substitute joins the court with the open seat');
+select t.eq((select string_agg(court_number || ':' || cardinality(team1_ids) || 'v' || cardinality(team2_ids), ' ' order by court_number)
+               from public.rounds r join public.sessions s on s.id = r.session_id
+              where s.code = :'code4' and r.ended_at is null), '1:2v2 2:2v2', 'courts: each game records its own teams');
+
+-- the organizer adds and removes courts
+select t.expect_error(format($$select public.set_court_count(%L, 'nope', 3)$$, :'code4'), 'NOT_AUTHORIZED');
+select t.expect_error(format($$select public.set_court_count(%L, %L, 0)$$, :'code4', :'key4'), 'INVALID_COURT_COUNT');
+select t.expect_error(format($$select public.set_court_count(%L, %L, 9)$$, :'code4', :'key4'), 'INVALID_COURT_COUNT');
+select t.expect_error(format($$select public.set_court_count(%L, %L, null)$$, :'code4', :'key4'), 'INVALID_COURT_COUNT');
+select t.expect_error(format($$select public.set_court_count(%L, %L, 1)$$, :'code4', :'key4'), 'COURT_IN_USE');
+select public.set_court_count(:'code4', :'key4', 3);
+select public.start_game(:'code4', :'key4');
+select t.eq(t.courts(:'code4'), '1:A,C,D,M 2:I,J,K,L 3:E,F,G,H | ', 'courts: added court can be started');
+select t.eq(json_array_length(public.get_session_state(:'code4')->'current_rounds'), 3, 'courts: state lists every running game');
+select t.eq((public.get_session_state(:'code4')->'session'->>'court_count')::int, 3, 'courts: state has the court count');
+select public.set_paused(:'code4', :'key4', true);
+select public.end_game(:'code4', :'key4', 4);
+select public.set_court_count(:'code4', :'key4', 2);
+select t.eq(t.courts(:'code4'), '1:A,C,D,M 2:I,J,K,L | E,F,G,H', 'courts: a free court can be removed');
+select public.set_paused(:'code4', :'key4', false);
+
+-- fair random must leave the other court alone and still pick the fewest games
+select public.set_rotation_mode(:'code4', :'key4', 'fair_random');
+select public.end_game(:'code4', :'key4', 1);
+select t.eq(t.courts(:'code4') like '%2:I,J,K,L |%', true, 'courts: fair random leaves the other game alone');
+select t.eq((select count(*)::int from public.players p join public.sessions s on s.id = p.session_id
+              where s.code = :'code4' and p.state = 'waiting'
+                and p.games_played < (select max(p2.games_played) from public.players p2
+                                       where p2.session_id = s.id and p2.court_number = 1)), 0,
+            'courts: fair random picks the fewest games among those not playing');
+select public.close_session(:'code4', :'key4');
+select t.eq((select count(*)::int from public.rounds r join public.sessions s on s.id = r.session_id
+              where s.code = :'code4' and r.ended_at is null), 0, 'courts: close ends every game');
+
 -- ---------- state snapshot ----------
-select t.eq((public.get_session_state(:'code2')->'current_round'->>'round_number')::int, 4, 'state: current round');
+select t.eq((public.get_session_state(:'code2')->'current_rounds'->0->>'round_number')::int, 4, 'state: current round');
 select t.eq(json_array_length(public.get_session_state(:'code2')->'players'), 4, 'state: players');
 select t.eq((public.get_session_state(lower(:'code2'))->'session'->>'name'), 'Small', 'state: code is case-insensitive');
 select t.eq(public.get_session_state('NOPE00')::text, null, 'state: unknown code returns null');

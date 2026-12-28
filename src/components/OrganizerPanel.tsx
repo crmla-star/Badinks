@@ -1,15 +1,19 @@
-import type { GamePhase } from '../lib/queue'
+import { MAX_COURTS, PLAYERS_PER_GAME, type Court } from '../lib/queue'
 import type { RotationMode } from '../lib/types'
 import { Button, Card } from './ui'
 
 interface Props {
-  phase: GamePhase
+  closed: boolean
+  courts: Court[]
+  waitingCount: number
   paused: boolean
   rotationMode: RotationMode
   onSetRotation: (mode: RotationMode) => void
   pending: string | null
-  onStart: () => void
-  onEnd: () => void
+  /** null = every free court */
+  onStart: (court: number | null) => void
+  onEnd: (court: Court) => void
+  onSetCourts: (count: number) => void
   onTogglePause: () => void
   onCopyOrganizerLink: () => void
   onReset: () => void
@@ -18,8 +22,12 @@ interface Props {
 
 export function OrganizerPanel(p: Props) {
   const busy = p.pending !== null
-  const closed = p.phase.kind === 'closed'
-  const playing = p.phase.kind === 'playing'
+  const { closed, courts } = p
+  const playing = courts.some((c) => c.round)
+  const canStart = !p.paused && p.waitingCount >= PLAYERS_PER_GAME
+  const free = courts.filter((c) => !c.round).length
+  const startable = canStart ? Math.min(free, Math.floor(p.waitingCount / PLAYERS_PER_GAME)) : 0
+  const last = courts[courts.length - 1]
 
   return (
     <Card className="ring-2! ring-court-700/15!">
@@ -32,29 +40,68 @@ export function OrganizerPanel(p: Props) {
 
       {!closed && (
         <>
-          {p.phase.kind === 'playing' ? (
-            <Button variant="court" size="lg" block onClick={p.onEnd} loading={p.pending === 'end'} disabled={busy}>
-              End game {p.phase.round}
-            </Button>
-          ) : (
-            <Button
-              size="lg"
-              block
-              onClick={p.onStart}
-              loading={p.pending === 'start'}
-              disabled={busy || p.phase.kind !== 'ready'}
-            >
-              Start game
+          {startable > 1 && (
+            <Button size="lg" block className="mb-3" onClick={() => p.onStart(null)} loading={p.pending === 'start-all'} disabled={busy}>
+              Start {startable} games
             </Button>
           )}
+          <ul className="space-y-2" aria-label="Courts">
+            {courts.map((c) => (
+              <li key={c.number} className="flex items-center justify-between gap-3 rounded-2xl bg-court-50 py-2 pr-2 pl-4">
+                <span className="min-w-0">
+                  <span className="block font-bold">Court {c.number}</span>
+                  <span className="block text-sm text-court-800/75">{c.round ? `Game ${c.round.round_number}` : 'Free'}</span>
+                </span>
+                {c.round ? (
+                  <Button
+                    variant="court"
+                    aria-label={`End game on court ${c.number}`}
+                    onClick={() => p.onEnd(c)}
+                    loading={p.pending === `end-${c.number}`}
+                    disabled={busy}
+                  >
+                    End game
+                  </Button>
+                ) : (
+                  <Button
+                    aria-label={`Start game on court ${c.number}`}
+                    onClick={() => p.onStart(c.number)}
+                    loading={p.pending === `start-${c.number}`}
+                    disabled={busy || !canStart}
+                  >
+                    Start game
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => p.onSetCourts(courts.length - 1)}
+              disabled={busy || courts.length <= 1 || Boolean(last?.round)}
+            >
+              − Remove court
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => p.onSetCourts(courts.length + 1)}
+              disabled={busy || courts.length >= MAX_COURTS}
+            >
+              + Add court
+            </Button>
+          </div>
           <p className="mt-2 min-h-5 text-center text-sm text-court-800/75">
-            {playing && (p.paused
-              ? 'Queue paused: the next game won’t start automatically.'
-              : p.rotationMode === 'fair_random'
-                ? 'Ending starts the next 4: fewest games played first, with new teams.'
-                : 'Ending moves these 4 to the back and starts the next 4.')}
-            {p.phase.kind === 'needPlayers' && `Need ${p.phase.missing} more to start.`}
-            {p.phase.kind === 'paused' && 'Resume the queue to start a game.'}
+            {p.paused
+              ? playing ? 'Queue paused: next games won’t start automatically.' : 'Resume the queue to start a game.'
+              : free > 0 && !canStart
+                ? `Need ${PLAYERS_PER_GAME - p.waitingCount} more waiting to start a free court.`
+                : playing && (p.rotationMode === 'fair_random'
+                  ? 'Ending a game puts the next 4 on that court: fewest games played first, with new teams.'
+                  : 'Ending a game moves its 4 players to the back and puts the next 4 on that court.')}
+            {courts.length > 1 && last?.round && ` To remove court ${last.number}, end its game while the queue is paused.`}
           </p>
 
           <div className="mt-3 grid grid-cols-2 gap-2">
@@ -100,7 +147,7 @@ export function OrganizerPanel(p: Props) {
                   )
                 })}
               </div>
-              <p className="mt-2 text-xs text-court-800/70">Changes apply when the current game ends.</p>
+              <p className="mt-2 text-xs text-court-800/70">Changes apply when the next game ends.</p>
             </fieldset>
           )}
           <Button variant="danger" size="sm" onClick={p.onReset} disabled={busy}>

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import type { GamePhase, QueuedPlayer, QueueView } from '../lib/queue'
+import type { Court, IdlePhase, QueuedPlayer, QueueView } from '../lib/queue'
 import { PLAYERS_PER_GAME } from '../lib/queue'
 import { Card, SectionLabel } from './ui'
 
@@ -11,17 +11,21 @@ interface AdminRowActions {
 
 interface Props {
   view: QueueView
-  phase: GamePhase
+  courts: Court[]
   /** fair random: order after "up next" is reshuffled at the end of each game */
   mixed?: boolean
   meId: string | null
   admin: AdminRowActions | null
 }
 
-export function QueueBoard({ view, phase, meId, admin, mixed }: Props) {
+export function QueueBoard({ view, courts, meId, admin, mixed }: Props) {
   return (
     <div className="space-y-4">
-      <NowPlaying view={view} phase={phase} meId={meId} admin={admin} />
+      <div className={`grid gap-4 ${courts.length > 1 ? 'lg:grid-cols-2' : ''}`}>
+        {courts.map((c) => (
+          <CourtCard key={c.number} court={c} only={courts.length === 1} meId={meId} admin={admin} />
+        ))}
+      </div>
 
       <Card className="bg-ball-200! ring-ball-400/50!">
         <SectionLabel count={view.upNext.length}>Up next</SectionLabel>
@@ -34,9 +38,9 @@ export function QueueBoard({ view, phase, meId, admin, mixed }: Props) {
             ))}
           </ol>
         )}
-        {view.upNext.length > 0 && view.upNext.length < PLAYERS_PER_GAME && (
+        {view.upNext.length % PLAYERS_PER_GAME !== 0 && (
           <p className="mt-3 text-sm font-medium text-court-800">
-            {PLAYERS_PER_GAME - view.upNext.length} more needed for the next game
+            {PLAYERS_PER_GAME - (view.upNext.length % PLAYERS_PER_GAME)} more needed for {view.upNext.length > PLAYERS_PER_GAME ? 'another' : 'the next'} game
           </p>
         )}
       </Card>
@@ -62,27 +66,30 @@ export function QueueBoard({ view, phase, meId, admin, mixed }: Props) {
   )
 }
 
-function NowPlaying({ view, phase, meId, admin }: Props) {
+function CourtCard({
+  court, only, meId, admin,
+}: { court: Court; only: boolean; meId: string | null; admin: AdminRowActions | null }) {
+  const { players, round, idle } = court
+  const label = only ? 'Now playing' : `Court ${court.number}`
   // seats 1-2 = team 1, 3-4 = team 2; fall back to list order if slots are missing
-  const bySlot = (i: number) => view.playing.find((p) => p.court_slot === i + 1)
-  const unslotted = view.playing.filter((p) => !p.court_slot)
+  const bySlot = (i: number) => players.find((p) => p.court_slot === i + 1)
+  const unslotted = players.filter((p) => !p.court_slot)
   const seats = Array.from({ length: PLAYERS_PER_GAME }, (_, i) => bySlot(i) ?? unslotted.shift() ?? null)
-  const active = phase.kind === 'playing'
 
   return (
     <section
-      aria-label="Now playing"
+      aria-label={label}
       className="overflow-hidden rounded-3xl bg-court-800 p-5 text-white shadow-lg shadow-court-900/20"
     >
       <div className="mb-3 flex items-center justify-between">
         <h2 className="flex items-center gap-2 text-xs font-bold tracking-[0.14em] text-ball-300 uppercase">
-          {active && <span className="size-2.5 animate-pulse rounded-full bg-ball-400" aria-hidden="true" />}
-          Now playing
+          {round && <span className="size-2.5 animate-pulse rounded-full bg-ball-400" aria-hidden="true" />}
+          {label}
         </h2>
-        {active && <span className="text-sm font-semibold text-court-100">Game {phase.round}</span>}
+        {round && <span className="text-sm font-semibold text-court-100">Game {round.round_number}</span>}
       </div>
 
-      {active ? (
+      {round ? (
         <>
           <div className="overflow-hidden rounded-2xl border-2 border-white/30 bg-court-600">
             {[0, 1].map((team) => (
@@ -105,16 +112,16 @@ function NowPlaying({ view, phase, meId, admin }: Props) {
               </div>
             ))}
           </div>
-          {phase.short && (
+          {players.length < PLAYERS_PER_GAME && (
             <p className="mt-3 text-sm text-court-100">
               A seat is open — the next player to join fills it automatically.
             </p>
           )}
         </>
-      ) : (
+      ) : idle && (
         <div className="rounded-2xl border-2 border-dashed border-white/25 px-4 py-6 text-center">
-          <p className="text-xl font-bold">{idleTitle(phase)}</p>
-          <p className="mt-1 text-court-100">{idleBody(phase)}</p>
+          <p className="text-xl font-bold">{idleTitle(idle)}</p>
+          <p className="mt-1 text-court-100">{idleBody(idle)}</p>
         </div>
       )}
     </section>
@@ -145,24 +152,22 @@ function Seat({ p, meId, admin }: { p: QueuedPlayer | null; meId: string | null;
   )
 }
 
-function idleTitle(phase: GamePhase) {
+function idleTitle(phase: IdlePhase) {
   switch (phase.kind) {
     case 'closed': return 'Session closed'
     case 'paused': return 'Queue paused'
     case 'ready': return 'Court is free'
     case 'needPlayers': return 'Waiting for players'
-    default: return ''
   }
 }
 
-function idleBody(phase: GamePhase) {
+function idleBody(phase: IdlePhase) {
   switch (phase.kind) {
     case 'closed': return 'Thanks for playing!'
     case 'paused': return 'The organizer will resume the rotation soon.'
     case 'ready': return 'Waiting for the organizer to start the game.'
     case 'needPlayers':
       return `Need ${phase.missing} more player${phase.missing === 1 ? '' : 's'} to start a game.`
-    default: return ''
   }
 }
 
