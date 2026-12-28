@@ -7,7 +7,7 @@ import { Button, Card, Logo, Spinner } from '../components/ui'
 import { useAction } from '../hooks/useAction'
 import { useSessionState, type LiveStatus } from '../hooks/useSessionState'
 import { api, type ApiError } from '../lib/api'
-import { describeMe, formatMatchup, gamePhase, splitQueue, type GamePhase } from '../lib/queue'
+import { describeMe, formatMatchup, freeCourtCount, gamePhase, listCourts, splitQueue, type GamePhase } from '../lib/queue'
 import { navigate, sessionUrl } from '../lib/router'
 import { copyLink, shareLink } from '../lib/share'
 import { storage, type MyPlayer } from '../lib/storage'
@@ -36,7 +36,7 @@ export function SessionPage({ code }: { code: string }) {
     showToast("You're no longer in the queue.", 'info')
   }, [meGone, code])
 
-  const view = useMemo(() => splitQueue(state?.players ?? []), [state])
+  const view = useMemo(() => splitQueue(state?.players ?? [], state ? freeCourtCount(state) : 0), [state])
 
   if (status === 'loading') return <FullScreen><Spinner className="size-8 text-court-700" /></FullScreen>
   if (status === 'notFound') {
@@ -65,7 +65,8 @@ export function SessionPage({ code }: { code: string }) {
   const { session } = state
   const phase = gamePhase(state)
   const closed = session.status === 'closed'
-  const myInfo = describeMe(view, me?.id ?? null, phase.kind === 'playing')
+  const courts = listCourts(state, view)
+  const myInfo = describeMe(view, me?.id ?? null, session.court_count, freeCourtCount(state))
 
   const join = async (name: string) => {
     setJoinError(null)
@@ -154,7 +155,9 @@ export function SessionPage({ code }: { code: string }) {
 
           {adminKey && (
             <OrganizerPanel
-              phase={phase}
+              closed={closed}
+              courts={courts}
+              waitingCount={view.upNext.length + view.waiting.length}
               paused={session.is_paused}
               rotationMode={session.rotation_mode}
               onSetRotation={(mode) =>
@@ -162,30 +165,38 @@ export function SessionPage({ code }: { code: string }) {
                   mode === 'fifo' ? 'Rotation: classic 4 off, 4 on' : 'Rotation: mix it up')
               }
               pending={pending}
-              onStart={() => fire('start', () => api.startGame(code, adminKey), 'Game on! 🎉')}
-              onEnd={() => {
-                const round = state.current_round?.round_number
+              onStart={(court) =>
+                fire(`start-${court ?? 'all'}`, () => api.startGame(code, adminKey, court), 'Game on! 🎉')
+              }
+              onSetCourts={(count) =>
+                fire('courts', () => api.setCourtCount(code, adminKey, count),
+                  `Now using ${count} court${count === 1 ? '' : 's'}`)
+              }
+              onEnd={(court) => {
+                const round = court.round?.round_number
                 if (round === undefined) return
-                const onCourt = view.playing.map((p) => p.name)
-                const nextUp = view.upNext.map((p) => p.name)
-                const startsNext = !session.is_paused && view.playing.length + view.upNext.length + view.waiting.length >= 4
+                // in queue order, which is the order they go to the back in
+                const onCourt = [...court.players].sort((a, b) => a.queue_pos - b.queue_pos).map((p) => p.name)
+                const inLine = [...view.upNext, ...view.waiting].map((p) => p.name)
+                const startsNext = !session.is_paused && onCourt.length + inLine.length >= 4
+                const where = courts.length > 1 ? `court ${court.number}` : 'court'
                 const mixed = session.rotation_mode === 'fair_random'
                 setConfirm({
-                  title: `End game ${round}?`,
+                  title: courts.length > 1 ? `End game ${round} on court ${court.number}?` : `End game ${round}?`,
                   body: (mixed
                     ? `${onCourt.join(', ') || 'The players on court'} come off.` +
-                      (startsNext ? ' The next four are picked from whoever has played the fewest games, with new teams.' : '')
+                      (startsNext ? ' The next four are whoever is free and has played the fewest games, with new teams.' : '')
                     : `${onCourt.join(', ') || 'The players on court'} move to the back of the line.` +
                       (startsNext
-                        ? ` Next on court: ${(nextUp.length >= 4 ? nextUp : [...nextUp, ...onCourt].slice(0, 4)).join(', ')}.`
+                        ? ` Next on ${where}: ${[...inLine, ...onCourt].slice(0, 4).join(', ')}.`
                         : '')) +
                     (session.is_paused ? ' The queue is paused, so the next game won’t start yet.' : ''),
                   confirmLabel: 'End game',
                   tone: 'court',
                   onConfirm: () =>
-                    fire('end', async () => {
+                    fire(`end-${court.number}`, async () => {
                       const r = await api.endGame(code, adminKey, round)
-                      showToast(r.next_started ? 'Next four are on court!' : 'Game ended', 'success')
+                      showToast(r.next_started ? `Next four are on ${where}!` : 'Game ended', 'success')
                     }),
                 })
               }}
@@ -200,7 +211,7 @@ export function SessionPage({ code }: { code: string }) {
               onReset={() =>
                 setConfirm({
                   title: 'Reset this session?',
-                  body: 'Everyone will be removed from the queue and the current game ends. This cannot be undone.',
+                  body: 'Everyone will be removed from the queue and all running games end. This cannot be undone.',
                   confirmLabel: 'Reset',
                   onConfirm: () => fire('reset', () => api.resetSession(code, adminKey), 'Session reset'),
                 })
@@ -208,7 +219,7 @@ export function SessionPage({ code }: { code: string }) {
               onClose={() =>
                 setConfirm({
                   title: 'Close this session?',
-                  body: 'The current game ends and nobody can join anymore. You can reopen it later with Reset.',
+                  body: 'All running games end and nobody can join anymore. You can reopen it later with Reset.',
                   confirmLabel: 'Close session',
                   onConfirm: () => fire('close', () => api.closeSession(code, adminKey), 'Session closed'),
                 })
@@ -231,7 +242,7 @@ export function SessionPage({ code }: { code: string }) {
 
         {/* Live queue column */}
         <div className="mt-6 lg:mt-0">
-          <QueueBoard view={view} phase={phase} meId={me?.id ?? null} admin={admin} mixed={session.rotation_mode === 'fair_random'} />
+          <QueueBoard view={view} courts={courts} meId={me?.id ?? null} admin={admin} mixed={session.rotation_mode === 'fair_random'} />
 
           {state.recent_rounds.length > 0 && (
             <details className="mt-4 rounded-3xl bg-white px-5 py-1 ring-1 ring-court-900/5">
@@ -242,7 +253,7 @@ export function SessionPage({ code }: { code: string }) {
               <ol className="space-y-2 pb-4">
                 {state.recent_rounds.map((r) => (
                   <li key={r.round_number} className="text-sm">
-                    <span className="font-bold text-court-800">Game {r.round_number}:</span>{' '}
+                    <span className="font-bold text-court-800">Game {r.round_number}{session.court_count > 1 && ` (court ${r.court_number})`}:</span>{' '}
                     <span className="text-court-900/80">{formatMatchup(r.player_names) || '—'}</span>
                   </li>
                 ))}
@@ -297,7 +308,7 @@ function useOrganizerKey(code: string) {
 
 function PhaseBadge({ phase }: { phase: GamePhase }) {
   const map: Record<GamePhase['kind'], [string, string]> = {
-    playing: [phase.kind === 'playing' ? `Game ${phase.round} in progress` : '', 'bg-court-700 text-white'],
+    playing: [phase.kind !== 'playing' ? '' : phase.rounds.length === 1 ? `Game ${phase.rounds[0]} in progress` : `${phase.rounds.length} games in progress`, 'bg-court-700 text-white'],
     paused: ['Paused', 'bg-amber-100 text-amber-900'],
     ready: ['Ready to start', 'bg-ball-300 text-court-900'],
     needPlayers: ['Waiting for players', 'bg-court-100 text-court-800'],

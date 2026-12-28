@@ -13,6 +13,9 @@ const MESSAGES: Record<string, string> = {
   PIN_NOT_CONFIGURED: 'No organizer PIN is set up yet — see the README.',
   QUEUE_PAUSED: 'The queue is paused. Resume it first.',
   GAME_IN_PROGRESS: 'A game is already in progress.',
+  INVALID_COURT: 'That court is no longer in use.',
+  INVALID_COURT_COUNT: 'You can run 1 to 8 courts.',
+  COURT_IN_USE: 'End the game on that court before removing it.',
   NOT_ENOUGH_PLAYERS: 'Need at least 4 waiting players to start.',
   ROUND_ALREADY_ENDED: 'That game was already ended.',
   PLAYER_NOT_FOUND: 'That player is no longer in the queue.',
@@ -63,7 +66,9 @@ export const api = {
   verifyOrganizer: (code: string, key: string) =>
     rpc<boolean>('verify_organizer', { p_code: code, p_admin_key: key }),
 
-  startGame: (code: string, key: string) => rpc<void>('start_game', { p_code: code, p_admin_key: key }),
+  /** Starts one court, or every free court when `court` is null. */
+  startGame: (code: string, key: string, court: number | null) =>
+    rpc<void>('start_game', { p_code: code, p_admin_key: key, p_court: court }),
 
   endGame: (code: string, key: string, round: number) =>
     rpc<{ next_started: boolean }>('end_game', { p_code: code, p_admin_key: key, p_round_number: round }),
@@ -79,6 +84,9 @@ export const api = {
 
   setRotationMode: (code: string, key: string, mode: RotationMode) =>
     rpc<void>('set_rotation_mode', { p_code: code, p_admin_key: key, p_mode: mode }),
+
+  setCourtCount: (code: string, key: string, count: number) =>
+    rpc<void>('set_court_count', { p_code: code, p_admin_key: key, p_count: count }),
 
   resetSession: (code: string, key: string) => rpc<void>('reset_session', { p_code: code, p_admin_key: key }),
 

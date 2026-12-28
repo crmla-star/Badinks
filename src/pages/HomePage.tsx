@@ -11,7 +11,7 @@ export function HomePage() {
     <div className="mx-auto max-w-md px-4 pt-[max(1.5rem,env(safe-area-inset-top))] pb-16">
       <header className="flex flex-col items-center pt-6 pb-8 text-center">
         <Logo size="lg" />
-        <p className="mt-3 text-lg text-court-800/80">One court. Fair rotation. Zero arguing.</p>
+        <p className="mt-3 text-lg text-court-800/80">Every court. Fair rotation. Zero arguing.</p>
       </header>
 
       <div className="space-y-4">

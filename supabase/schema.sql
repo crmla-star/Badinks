@@ -90,6 +90,13 @@ alter table public.players  add column if not exists games_played int not null d
 alter table public.players  add column if not exists court_slot smallint;
 alter table public.rounds   add column if not exists team1_ids uuid[] not null default '{}';
 alter table public.rounds   add column if not exists team2_ids uuid[] not null default '{}';
+-- how many courts the organizer is running (new sessions start with 2)
+alter table public.sessions add column if not exists court_count smallint not null default 2;
+-- which court a player is on; null while waiting
+alter table public.players  add column if not exists court_number smallint;
+alter table public.rounds   add column if not exists court_number smallint not null default 1;
+-- games already running when upgrading from the one-court version are on court 1
+update public.players set court_number = 1 where state = 'playing' and court_number is null;
 do $$
 begin
   if not exists (select 1 from pg_constraint where conname = 'sessions_rotation_mode_check') then
@@ -100,11 +107,26 @@ begin
     alter table public.players add constraint players_court_slot_check
       check (court_slot between 1 and 4);
   end if;
+  if not exists (select 1 from pg_constraint where conname = 'sessions_court_count_check') then
+    alter table public.sessions add constraint sessions_court_count_check
+      check (court_count between 1 and 8);
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'players_court_number_check') then
+    alter table public.players add constraint players_court_number_check
+      check ((state = 'playing') = (court_number is not null));
+  end if;
 end $$;
 
--- at most ONE active (not ended) game per session — enforced by the database
-create unique index if not exists rounds_one_active_idx
-  on public.rounds (session_id) where ended_at is null;
+-- at most ONE active (not ended) game per court — enforced by the database
+drop index if exists public.rounds_one_active_idx;
+create unique index if not exists rounds_one_active_per_court_idx
+  on public.rounds (session_id, court_number) where ended_at is null;
+
+-- Functions whose parameters changed since an earlier release; without this,
+-- re-running the file would leave the old versions next to the new ones.
+drop function if exists public.start_game(text, text);
+drop function if exists pbq_private.try_start(public.sessions);
+drop function if exists pbq_private.assign_teams(uuid);
 
 -- -----------------------------------------------------------------------------
 -- Access policies: public may read sessions/players/rounds, nothing else.
@@ -201,6 +223,7 @@ as $$
   update public.sessions set version = version + 1, updated_at = now() where id = p_session_id;
 $$;
 
+-- Copies who is on each court into that court's active round.
 create or replace function pbq_private.sync_round_names(p_session_id uuid)
 returns void language sql
 set search_path = pg_catalog, public
@@ -209,15 +232,15 @@ as $$
      set player_names = coalesce((
            select array_agg(p.name order by p.court_slot nulls last, p.queue_pos)
              from public.players p
-            where p.session_id = p_session_id and p.state = 'playing'), '{}'),
+            where p.session_id = p_session_id and p.court_number = r.court_number), '{}'),
          team1_ids = coalesce((
            select array_agg(p.id order by p.court_slot)
              from public.players p
-            where p.session_id = p_session_id and p.state = 'playing' and p.court_slot in (1, 2)), '{}'),
+            where p.session_id = p_session_id and p.court_number = r.court_number and p.court_slot in (1, 2)), '{}'),
          team2_ids = coalesce((
            select array_agg(p.id order by p.court_slot)
              from public.players p
-            where p.session_id = p_session_id and p.state = 'playing' and p.court_slot in (3, 4)), '{}')
+            where p.session_id = p_session_id and p.court_number = r.court_number and p.court_slot in (3, 4)), '{}')
    where r.session_id = p_session_id and r.ended_at is null;
 $$;
 
@@ -232,9 +255,9 @@ as $$
        or (x = any(r.team2_ids) and y = any(r.team2_ids)));
 $$;
 
--- Splits the 4 players on court into two teams, choosing the pairing whose
+-- Splits the 4 players on one court into two teams, choosing the pairing whose
 -- partners have played together least often this session (ties: random).
-create or replace function pbq_private.assign_teams(p_session_id uuid)
+create or replace function pbq_private.assign_teams(p_session_id uuid, p_court int)
 returns void language plpgsql
 set search_path = pg_catalog, public, pbq_private
 as $$
@@ -247,11 +270,11 @@ declare
   v_score int;
 begin
   select array_agg(id order by random()) into v_ids
-    from public.players where session_id = p_session_id and state = 'playing';
+    from public.players where session_id = p_session_id and court_number = p_court;
   if coalesce(array_length(v_ids, 1), 0) <> 4 then
     update public.players p set court_slot = o.rn
       from (select id, row_number() over (order by queue_pos) as rn
-              from public.players where session_id = p_session_id and state = 'playing') o
+              from public.players where session_id = p_session_id and court_number = p_court) o
      where p.id = o.id;
     return;
   end if;
@@ -265,24 +288,25 @@ begin
   end loop;
 end $$;
 
--- If a game is running with fewer than 4 players (someone left), pull the
--- next waiting players in from the front of the queue.
+-- If any running game has fewer than 4 players (someone left), pull the next
+-- waiting players in from the front of the queue.
 create or replace function pbq_private.fill_game(p_session_id uuid)
 returns void language plpgsql
 set search_path = pg_catalog, public, pbq_private
 as $$
-declare v_slot int;
+declare v_seat record;
 begin
-  if not exists (select 1 from public.rounds where session_id = p_session_id and ended_at is null) then
-    return;
-  end if;
-  for v_slot in
-    select g from generate_series(1, 4) g
-     where g not in (select court_slot from public.players
-                      where session_id = p_session_id and state = 'playing' and court_slot is not null)
-     order by g
+  for v_seat in
+    select r.court_number, g as slot
+      from public.rounds r cross join generate_series(1, 4) g
+     where r.session_id = p_session_id and r.ended_at is null
+       and not exists (select 1 from public.players p
+                        where p.session_id = p_session_id
+                          and p.court_number = r.court_number and p.court_slot = g)
+     order by r.court_number, g
   loop
-    update public.players set state = 'playing', court_slot = v_slot
+    update public.players
+       set state = 'playing', court_number = v_seat.court_number, court_slot = v_seat.slot
      where id = (select id from public.players
                   where session_id = p_session_id and state = 'waiting'
                   order by queue_pos limit 1);
@@ -291,32 +315,34 @@ begin
   perform pbq_private.sync_round_names(p_session_id);
 end $$;
 
--- Starts a game with the first 4 waiting players if allowed. Returns true if
--- a game was started.
-create or replace function pbq_private.try_start(p_session public.sessions)
+-- Starts a game on one court with the first 4 waiting players if allowed.
+-- Returns true if a game was started.
+create or replace function pbq_private.try_start(p_session public.sessions, p_court int)
 returns boolean language plpgsql
 set search_path = pg_catalog, public, pbq_private
 as $$
 declare v_round int;
 begin
   if p_session.status <> 'open' or p_session.is_paused then return false; end if;
-  if exists (select 1 from public.rounds where session_id = p_session.id and ended_at is null) then
+  if exists (select 1 from public.rounds
+              where session_id = p_session.id and court_number = p_court and ended_at is null) then
     return false;
   end if;
   if (select count(*) from public.players where session_id = p_session.id and state = 'waiting') < 4 then
     return false;
   end if;
 
-  update public.players set state = 'playing'
+  update public.players set state = 'playing', court_number = p_court
    where id in (select id from public.players
                  where session_id = p_session.id and state = 'waiting'
                  order by queue_pos limit 4);
-  perform pbq_private.assign_teams(p_session.id);
+  perform pbq_private.assign_teams(p_session.id, p_court);
 
   update public.sessions set round_count = round_count + 1
    where id = p_session.id returning round_count into v_round;
 
-  insert into public.rounds (session_id, round_number) values (p_session.id, v_round);
+  insert into public.rounds (session_id, round_number, court_number)
+    values (p_session.id, v_round, p_court);
   perform pbq_private.sync_round_names(p_session.id);
   return true;
 end $$;
@@ -458,25 +484,43 @@ begin
   );
 end $$;
 
-create or replace function public.start_game(p_code text, p_admin_key text)
+-- Starts a game on court p_court, or on every free court (as far as the
+-- waiting players go) when p_court is null.
+create or replace function public.start_game(p_code text, p_admin_key text, p_court int default null)
 returns void language plpgsql security definer
 set search_path = pg_catalog, public, pbq_private
 as $$
-declare v_s public.sessions;
+declare
+  v_s       public.sessions;
+  v_court   int;
+  v_free    boolean := false;
+  v_started boolean := false;
 begin
   v_s := pbq_private.lock_session_admin(p_code, p_admin_key);
   if v_s.status <> 'open' then perform pbq_private.fail('SESSION_CLOSED'); end if;
   if v_s.is_paused then perform pbq_private.fail('QUEUE_PAUSED'); end if;
-  if exists (select 1 from public.rounds where session_id = v_s.id and ended_at is null) then
-    perform pbq_private.fail('GAME_IN_PROGRESS');
+  if p_court is not null and p_court not between 1 and v_s.court_count then
+    perform pbq_private.fail('INVALID_COURT');
   end if;
-  if not pbq_private.try_start(v_s) then perform pbq_private.fail('NOT_ENOUGH_PLAYERS'); end if;
+  for v_court in
+    select g from generate_series(1, v_s.court_count) g
+     where (p_court is null or g = p_court)
+       and not exists (select 1 from public.rounds
+                        where session_id = v_s.id and court_number = g and ended_at is null)
+     order by g
+  loop
+    v_free := true;
+    exit when not pbq_private.try_start(v_s, v_court);
+    v_started := true;
+  end loop;
+  if not v_free then perform pbq_private.fail('GAME_IN_PROGRESS'); end if;
+  if not v_started then perform pbq_private.fail('NOT_ENOUGH_PLAYERS'); end if;
   perform pbq_private.bump(v_s.id);
 end $$;
 
 -- Ends round p_round_number. The 4 players who just played move to the back
--- (keeping their relative order) and the next 4 start automatically unless the
--- queue is paused. Passing the round number makes this idempotent: a second
+-- and the next 4 start on the same court automatically unless the queue is
+-- paused. Games on other courts are not touched. Passing the round number makes this idempotent: a second
 -- click for the same round fails with ROUND_ALREADY_ENDED instead of
 -- advancing the queue again. (The app also asks for confirmation first.)
 create or replace function public.end_game(p_code text, p_admin_key text, p_round_number int)
@@ -491,8 +535,8 @@ declare
 begin
   v_s := pbq_private.lock_session_admin(p_code, p_admin_key);
   select * into v_round from public.rounds
-   where session_id = v_s.id and ended_at is null;
-  if not found or v_round.round_number <> p_round_number then
+   where session_id = v_s.id and round_number = p_round_number and ended_at is null;
+  if not found then
     perform pbq_private.fail('ROUND_ALREADY_ENDED');
   end if;
 
@@ -500,30 +544,31 @@ begin
   update public.rounds set ended_at = now() where id = v_round.id;
 
   update public.players set games_played = games_played + 1
-   where session_id = v_s.id and state = 'playing';
+   where session_id = v_s.id and court_number = v_round.court_number;
 
   select coalesce(max(queue_pos), 0) into v_max from public.players where session_id = v_s.id;
   if v_s.rotation_mode = 'fifo' then
     -- classic: the 4 who played go to the back, in order
     update public.players p
-       set state = 'waiting', court_slot = null, queue_pos = v_max + o.rn
+       set state = 'waiting', court_number = null, court_slot = null, queue_pos = v_max + o.rn
       from (select id, row_number() over (order by queue_pos) as rn
               from public.players
-             where session_id = v_s.id and state = 'playing') o
+             where session_id = v_s.id and court_number = v_round.court_number) o
      where p.id = o.id;
   else
-    -- fair random: re-order everyone by games played (fewest first), ties at random
-    update public.players set state = 'waiting', court_slot = null
-     where session_id = v_s.id and state = 'playing';
+    -- fair random: re-order everyone who is not on another court by games
+    -- played (fewest first), ties at random
+    update public.players set state = 'waiting', court_number = null, court_slot = null
+     where session_id = v_s.id and court_number = v_round.court_number;
     update public.players p
        set queue_pos = v_max + o.rn
       from (select id, row_number() over (order by games_played, random()) as rn
               from public.players
-             where session_id = v_s.id) o
+             where session_id = v_s.id and state = 'waiting') o
      where p.id = o.id;
   end if;
 
-  v_started := pbq_private.try_start(v_s);
+  v_started := pbq_private.try_start(v_s, v_round.court_number);
   perform pbq_private.bump(v_s.id);
   return json_build_object('next_started', v_started);
 end $$;
@@ -540,7 +585,7 @@ begin
 end $$;
 
 -- 'fair_random' (fewest games first, ties random) or 'fifo' (4 off, 4 on).
--- Takes effect when the current game ends.
+-- Takes effect when the next game ends.
 create or replace function public.set_rotation_mode(p_code text, p_admin_key text, p_mode text)
 returns void language plpgsql security definer
 set search_path = pg_catalog, public, pbq_private
@@ -550,6 +595,26 @@ begin
   v_s := pbq_private.lock_session_admin(p_code, p_admin_key);
   if p_mode not in ('fair_random', 'fifo') then perform pbq_private.fail('INVALID_MODE'); end if;
   update public.sessions set rotation_mode = p_mode where id = v_s.id;
+  perform pbq_private.bump(v_s.id);
+end $$;
+
+-- Sets how many courts are in use (1-8). A court with a game on it can't be
+-- taken away; end that game first. New courts start out free.
+create or replace function public.set_court_count(p_code text, p_admin_key text, p_count int)
+returns void language plpgsql security definer
+set search_path = pg_catalog, public, pbq_private
+as $$
+declare v_s public.sessions;
+begin
+  v_s := pbq_private.lock_session_admin(p_code, p_admin_key);
+  if p_count is null or p_count not between 1 and 8 then
+    perform pbq_private.fail('INVALID_COURT_COUNT');
+  end if;
+  if exists (select 1 from public.rounds
+              where session_id = v_s.id and ended_at is null and court_number > p_count) then
+    perform pbq_private.fail('COURT_IN_USE');
+  end if;
+  update public.sessions set court_count = p_count where id = v_s.id;
   perform pbq_private.bump(v_s.id);
 end $$;
 
@@ -590,7 +655,7 @@ begin
   perform pbq_private.bump(v_s.id);
 end $$;
 
--- Clears every player and the current game. Session stays open; history kept.
+-- Clears every player and all running games. Session stays open; history kept.
 create or replace function public.reset_session(p_code text, p_admin_key text)
 returns void language plpgsql security definer
 set search_path = pg_catalog, public, pbq_private
@@ -604,7 +669,7 @@ begin
   perform pbq_private.bump(v_s.id);
 end $$;
 
--- Closes the session: ends the current game, no more joining.
+-- Closes the session: ends all running games, no more joining.
 create or replace function public.close_session(p_code text, p_admin_key text)
 returns void language plpgsql security definer
 set search_path = pg_catalog, public, pbq_private
@@ -613,7 +678,7 @@ declare v_s public.sessions;
 begin
   v_s := pbq_private.lock_session_admin(p_code, p_admin_key);
   update public.rounds set ended_at = now() where session_id = v_s.id and ended_at is null;
-  update public.players set state = 'waiting', court_slot = null where session_id = v_s.id;
+  update public.players set state = 'waiting', court_number = null, court_slot = null where session_id = v_s.id;
   update public.sessions set status = 'closed' where id = v_s.id;
   perform pbq_private.bump(v_s.id);
 end $$;
@@ -631,20 +696,24 @@ as $$
     'session', json_build_object(
       'id', s.id, 'code', s.code, 'name', s.name, 'status', s.status,
       'is_paused', s.is_paused, 'round_count', s.round_count, 'rotation_mode', s.rotation_mode,
+      'court_count', s.court_count,
       'version', s.version, 'created_at', s.created_at),
     'players', coalesce((
       select json_agg(json_build_object(
                'id', p.id, 'name', p.name, 'state', p.state,
                'games_played', p.games_played, 'court_slot', p.court_slot,
+               'court_number', p.court_number,
                'queue_pos', p.queue_pos, 'joined_at', p.joined_at) order by p.queue_pos)
         from public.players p where p.session_id = s.id), '[]'::json),
-    'current_round', (
-      select json_build_object('round_number', r.round_number,
-                               'player_names', r.player_names, 'started_at', r.started_at)
-        from public.rounds r where r.session_id = s.id and r.ended_at is null),
+    -- running games, at most one per court
+    'current_rounds', coalesce((
+      select json_agg(json_build_object(
+               'round_number', r.round_number, 'court_number', r.court_number,
+               'player_names', r.player_names, 'started_at', r.started_at) order by r.court_number)
+        from public.rounds r where r.session_id = s.id and r.ended_at is null), '[]'::json),
     'recent_rounds', coalesce((
       select json_agg(x order by x.round_number desc) from (
-        select r.round_number, r.player_names, r.started_at, r.ended_at
+        select r.round_number, r.court_number, r.player_names, r.started_at, r.ended_at
           from public.rounds r
          where r.session_id = s.id and r.ended_at is not null
          order by r.round_number desc limit 5) x), '[]'::json)
@@ -666,10 +735,11 @@ grant execute on function
   public.join_queue(text, text),
   public.leave_queue(text, uuid, text),
   public.verify_organizer(text, text),
-  public.start_game(text, text),
+  public.start_game(text, text, int),
   public.end_game(text, text, int),
   public.set_paused(text, text, boolean),
   public.set_rotation_mode(text, text, text),
+  public.set_court_count(text, text, int),
   public.skip_player(text, text, uuid),
   public.remove_player(text, text, uuid),
   public.reset_session(text, text),
